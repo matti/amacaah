@@ -91,8 +91,380 @@ ensure_ready() {
     find_cf_device
     echo "CF: $CF_DEV ($VM_IP)"
 
-    # Ensure AFFS kernel module is loaded
-    remote_sudo modprobe affs 2>/dev/null || true
+    deploy_fuse_script
+}
+
+deploy_fuse_script() {
+    remote "test -x /usr/local/bin/amacaah-fuse" 2>/dev/null && return
+    echo "Deploying FUSE script..."
+    remote "cat > /tmp/amacaah-fuse" << 'FUSEEOF'
+#!/opt/amitools/bin/python3
+"""FUSE filesystem for Amiga FFS partitions via amitools."""
+import errno
+import os
+import stat
+import sys
+import time
+
+from fuse import FUSE, FuseOSError, Operations
+
+from amitools.fs.ADFSVolume import ADFSVolume
+from amitools.fs.FSString import FSString
+from amitools.fs.MetaInfo import MetaInfo
+from amitools.fs.TimeStamp import TimeStamp
+from amitools.fs.blkdev.RawBlockDevice import RawBlockDevice
+from amitools.fs.block.BootBlock import BootBlock
+from amitools.fs.rdb.RDisk import RDisk
+
+AMIGA_EPOCH = 252460800
+
+
+def patch_bootblock():
+    orig_read = BootBlock.read
+
+    def patched_read(self):
+        orig_read(self)
+        n = self.blkdev.num_blocks
+        r = getattr(self.blkdev, "reserved", 2) or 2
+        self.calc_root_blk = (n - 1 + r) // 2
+
+    BootBlock.read = patched_read
+
+
+patch_bootblock()
+
+
+def amiga_to_unix(ts):
+    if ts is None:
+        return 0.0
+    return ts.get_secsf() + AMIGA_EPOCH
+
+
+def unix_to_amiga(unix_ts):
+    ts = TimeStamp()
+    ts.from_secs(unix_ts)
+    return ts
+
+
+def ami_path(path):
+    return path.lstrip("/")
+
+
+class AmigaFS(Operations):
+    def __init__(self, device, part_index):
+        self.device = device
+        self.part_index = part_index
+        self.vol = None
+        self.blkdev = None
+        self.rdisk = None
+        self.raw = None
+        self._open_files = {}
+        self._next_fd = 10
+        self._open()
+
+    def _open(self):
+        self.raw = RawBlockDevice(self.device, read_only=False)
+        self.raw.open()
+        self.rdisk = RDisk(self.raw)
+        self.rdisk.open()
+        part = self.rdisk.get_partition(self.part_index)
+        self.blkdev = part.create_blkdev(auto_close_rdb_blkdev=False)
+        self.blkdev.open()
+        self.vol = ADFSVolume(self.blkdev)
+        self.vol.open()
+
+    def _resolve(self, path):
+        p = ami_path(path)
+        if not p:
+            return self.vol.root_dir
+        node = self.vol.get_path_name(FSString(p))
+        if node is None:
+            raise FuseOSError(errno.ENOENT)
+        return node
+
+    def _parent_and_name(self, path):
+        p = ami_path(path)
+        if "/" in p:
+            parent_path, name = p.rsplit("/", 1)
+        else:
+            parent_path, name = "", p
+        if parent_path:
+            parent = self.vol.get_path_name(FSString(parent_path))
+        else:
+            parent = self.vol.root_dir
+        if parent is None:
+            raise FuseOSError(errno.ENOENT)
+        return parent, name
+
+    def _mode_from_node(self, node):
+        if node.is_dir():
+            mode = stat.S_IFDIR | 0o755
+        else:
+            mode = stat.S_IFREG | 0o644
+            mi = node.get_meta_info()
+            if mi:
+                pf = mi.get_protect_flags()
+                if pf and pf.is_e():
+                    mode |= 0o111
+        return mode
+
+    def _size_from_node(self, node):
+        if node.is_dir():
+            return 0
+        return node.get_size()
+
+    def _mtime_from_node(self, node):
+        mi = node.get_meta_info()
+        if mi:
+            return amiga_to_unix(mi.get_mod_ts())
+        return 0.0
+
+    def getattr(self, path, fh=None):
+        if fh is not None and fh in self._open_files:
+            info = self._open_files[fh]
+            node = self._resolve(path)
+            mtime = self._mtime_from_node(node)
+            return {
+                "st_mode": self._mode_from_node(node),
+                "st_nlink": 1,
+                "st_size": len(info["data"]),
+                "st_uid": 0, "st_gid": 0,
+                "st_atime": mtime, "st_mtime": mtime, "st_ctime": mtime,
+            }
+        node = self._resolve(path)
+        mtime = self._mtime_from_node(node)
+        return {
+            "st_mode": self._mode_from_node(node),
+            "st_nlink": 2 if node.is_dir() else 1,
+            "st_size": self._size_from_node(node),
+            "st_uid": 0, "st_gid": 0,
+            "st_atime": mtime, "st_mtime": mtime, "st_ctime": mtime,
+        }
+
+    def readdir(self, path, fh):
+        node = self._resolve(path)
+        entries = [".", ".."]
+        if node.is_dir():
+            node.flush()
+            node.ensure_entries()
+            for e in node.get_entries():
+                entries.append(e.name.get_unicode_name())
+        return entries
+
+    def open(self, path, flags):
+        node = self._resolve(path)
+        if not node.is_file():
+            raise FuseOSError(errno.EISDIR)
+        data = node.get_file_data()
+        if data is None:
+            data = bytearray()
+        else:
+            data = bytearray(data)
+        fd = self._next_fd
+        self._next_fd += 1
+        self._open_files[fd] = {"data": data, "path": path, "dirty": False}
+        return fd
+
+    def read(self, path, size, offset, fh):
+        if fh in self._open_files:
+            data = self._open_files[fh]["data"]
+            return bytes(data[offset : offset + size])
+        raise FuseOSError(errno.EBADF)
+
+    def write(self, path, data, offset, fh):
+        if fh not in self._open_files:
+            raise FuseOSError(errno.EBADF)
+        info = self._open_files[fh]
+        buf = info["data"]
+        end = offset + len(data)
+        if end > len(buf):
+            buf.extend(b"\x00" * (end - len(buf)))
+        buf[offset:end] = data
+        info["dirty"] = True
+        return len(data)
+
+    def release(self, path, fh):
+        if fh not in self._open_files:
+            return 0
+        info = self._open_files.pop(fh)
+        if info["dirty"]:
+            self._write_back(info["path"], info["data"])
+        return 0
+
+    def _write_back(self, path, data):
+        parent, name = self._parent_and_name(path)
+        try:
+            node = self._resolve(path)
+            node.delete()
+        except Exception:
+            pass
+        parent.flush()
+        parent.ensure_entries()
+        parent.create_file(FSString(name), bytes(data))
+        self.vol.bitmap.write()
+        self.blkdev.flush()
+        self.raw.flush()
+
+    def create(self, path, mode, fi=None):
+        parent, name = self._parent_and_name(path)
+        if len(name) > 30:
+            raise FuseOSError(errno.ENAMETOOLONG)
+        parent.create_file(FSString(name), b"")
+        self.raw.flush()
+        fd = self._next_fd
+        self._next_fd += 1
+        self._open_files[fd] = {"data": bytearray(), "path": path, "dirty": False}
+        return fd
+
+    def mkdir(self, path, mode):
+        parent, name = self._parent_and_name(path)
+        if len(name) > 30:
+            raise FuseOSError(errno.ENAMETOOLONG)
+        parent.create_dir(FSString(name))
+        self.raw.flush()
+        return 0
+
+    def rmdir(self, path):
+        node = self._resolve(path)
+        if not node.is_dir():
+            raise FuseOSError(errno.ENOTDIR)
+        node.delete(all=True)
+        if node.parent:
+            node.parent.flush()
+        self.raw.flush()
+        return 0
+
+    def unlink(self, path):
+        node = self._resolve(path)
+        if node.is_dir():
+            raise FuseOSError(errno.EISDIR)
+        node.delete()
+        if node.parent:
+            node.parent.flush()
+        self.raw.flush()
+        return 0
+
+    def truncate(self, path, length, fh=None):
+        if fh is not None and fh in self._open_files:
+            info = self._open_files[fh]
+            buf = info["data"]
+            if length < len(buf):
+                info["data"] = buf[:length]
+            elif length > len(buf):
+                buf.extend(b"\x00" * (length - len(buf)))
+            info["dirty"] = True
+            return 0
+        node = self._resolve(path)
+        if not node.is_file():
+            raise FuseOSError(errno.EISDIR)
+        data = node.get_file_data()
+        if data is None:
+            data = bytearray()
+        else:
+            data = bytearray(data)
+        if length < len(data):
+            data = data[:length]
+        elif length > len(data):
+            data.extend(b"\x00" * (length - len(data)))
+        self._write_back(path, data)
+        return 0
+
+    def rename(self, old, new):
+        old_node = self._resolve(old)
+        if old_node.is_file():
+            data = old_node.get_file_data()
+            if data is None:
+                data = b""
+            old_node.delete()
+            if old_node.parent:
+                old_node.parent.flush()
+            parent, name = self._parent_and_name(new)
+            try:
+                target = self._resolve(new)
+                target.delete()
+                parent.flush()
+                parent.ensure_entries()
+            except FuseOSError:
+                pass
+            parent.create_file(FSString(name), bytes(data))
+            self.raw.flush()
+        elif old_node.is_dir():
+            raise FuseOSError(errno.ENOSYS)
+        return 0
+
+    def statfs(self, path):
+        bs = self.blkdev.block_bytes
+        total = self.vol.get_total_blocks()
+        free = self.vol.get_free_blocks()
+        return {
+            "f_bsize": bs, "f_frsize": bs,
+            "f_blocks": total, "f_bfree": free, "f_bavail": free,
+            "f_files": total, "f_ffree": free, "f_favail": free,
+            "f_namemax": 30,
+        }
+
+    def chmod(self, path, mode):
+        try:
+            node = self._resolve(path)
+            mi = node.get_meta_info()
+            if mi is None:
+                return 0
+            pf = mi.get_protect_flags()
+            if mode & 0o111:
+                pf.set(pf.FIBF_EXECUTE)
+            else:
+                pf.clr(pf.FIBF_EXECUTE)
+            if mode & 0o200:
+                pf.set(pf.FIBF_WRITE)
+            else:
+                pf.clr(pf.FIBF_WRITE)
+            if mode & 0o400:
+                pf.set(pf.FIBF_READ)
+            else:
+                pf.clr(pf.FIBF_READ)
+            node.change_protect(pf.get_mask())
+        except Exception:
+            pass
+        return 0
+
+    def utimens(self, path, times=None):
+        try:
+            node = self._resolve(path)
+            if times is not None:
+                mtime = times[1]
+                if isinstance(mtime, tuple):
+                    mtime = mtime[0] + mtime[1] / 1e9
+            else:
+                mtime = time.time()
+            ts = unix_to_amiga(mtime)
+            node.change_mod_ts(ts)
+        except Exception:
+            pass
+        return 0
+
+    def destroy(self, path):
+        try:
+            if self.vol:
+                self.vol.close()
+            if self.blkdev:
+                self.blkdev.close()
+            if self.rdisk:
+                self.rdisk.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4:
+        print(f"Usage: {sys.argv[0]} <device> <partition-index> <mountpoint>",
+              file=sys.stderr)
+        sys.exit(1)
+    fs = AmigaFS(sys.argv[1], int(sys.argv[2]))
+    FUSE(fs, sys.argv[3], nothreads=True, foreground=False,
+         allow_other=True, nonempty=True, ro=False)
+FUSEEOF
+    remote_sudo mv /tmp/amacaah-fuse /usr/local/bin/amacaah-fuse
+    remote_sudo chmod +x /usr/local/bin/amacaah-fuse
 }
 
 find_cf_device() {
@@ -126,12 +498,15 @@ cmd_format() {
 
     ensure_ready
 
-    # Unmount all AFFS in VM
+    # Unmount all FUSE mounts in VM
     remote_sudo exportfs -ua 2>/dev/null || true
-    remote "mount" 2>/dev/null | grep affs | awk '{print $3}' | while read -r mp; do
+    local mounts
+    mounts=$(remote "mount" 2>/dev/null | grep "fuse.*$VM_MOUNT" | awk '{print $3}') || true
+    for mp in $mounts; do
         echo "Unmounting $mp..."
-        remote_sudo umount "$mp" 2>/dev/null || true
-    done || true
+        remote_sudo fusermount -u "$mp" 2>/dev/null || remote_sudo umount "$mp" 2>/dev/null || true
+    done
+    remote_sudo pkill -f amacaah-fuse 2>/dev/null || true
 
     # Write format script to VM
     remote "cat > /tmp/format_amacaah.py" << 'PYEOF'
@@ -190,11 +565,17 @@ PYEOF
     echo "Formatting Amiga FFS..."
     remote_sudo /opt/amitools/bin/python3 /tmp/format_amacaah.py "$CF_DEV" 2>&1
 
-    # Verify: mount and check empty
+    # Verify: mount via FUSE and check empty
+    deploy_fuse_script
     local mpoint="$VM_MOUNT/DH0"
     remote_sudo mkdir -p "$mpoint" 2>/dev/null
     remote_sudo rm -rf "$mpoint"/* 2>/dev/null || true
-    remote_sudo mount -t affs "$part" "$mpoint" 2>&1
+    remote_sudo amacaah-fuse "$CF_DEV" 0 "$mpoint" 2>&1
+    # Wait for FUSE mount
+    for _ in $(seq 1 10); do
+        remote "mountpoint -q $mpoint" 2>/dev/null && break
+        sleep 0.5
+    done
     local files
     files=$(remote "ls -A $mpoint" 2>/dev/null)
     if [ -n "$files" ]; then
@@ -203,7 +584,8 @@ PYEOF
     else
         echo "Verified: partition is empty"
     fi
-    remote_sudo umount "$mpoint" 2>/dev/null || true
+    remote_sudo fusermount -u "$mpoint" 2>/dev/null || remote_sudo umount "$mpoint" 2>/dev/null || true
+    remote_sudo pkill -f amacaah-fuse 2>/dev/null || true
 
     echo ""
     echo "Done. Now run: $0 mount"
@@ -213,10 +595,6 @@ cmd_mount() {
     sudo -v
     ensure_ready
 
-    # Ensure kernel sees partitions
-    remote_sudo partprobe "$CF_DEV" 2>/dev/null || true
-    sleep 1
-
     # Get partition names from RDB
     local parts
     parts=$(get_partitions)
@@ -225,44 +603,67 @@ cmd_mount() {
         return 1
     fi
 
-    # Mount each partition inside VM
-    local idx=1
+    # Mount each partition via FUSE
+    local idx=0
     remote_sudo mkdir -p "$VM_MOUNT" 2>/dev/null
     for name in $parts; do
-        local part="${CF_DEV}${idx}"
         local mpoint="$VM_MOUNT/$name"
 
-        # Wait for partition device
-        for _ in $(seq 1 5); do
-            remote "test -b $part" 2>/dev/null && break
-            sleep 1
-        done
-
-        if remote "mount | grep -q '$mpoint'" 2>/dev/null; then
-            echo "$name ($part): already mounted"
-        else
-            echo "Mounting $name ($part)..."
-            remote_sudo mkdir -p "$mpoint"
-            remote_sudo mount -t affs "$part" "$mpoint" 2>&1
+        if remote "mountpoint -q $mpoint" 2>/dev/null; then
+            echo "$name: already mounted"
+            idx=$((idx + 1))
+            continue
         fi
+
+        echo "Mounting $name (partition $idx)..."
+        remote_sudo mkdir -p "$mpoint"
+        if ! remote_sudo amacaah-fuse "$CF_DEV" "$idx" "$mpoint" 2>&1; then
+            echo "WARNING: $name (partition $idx) failed to mount, skipping"
+            idx=$((idx + 1))
+            continue
+        fi
+
+        # Wait for FUSE mount to establish
+        local ok=0
+        for _ in $(seq 1 10); do
+            if remote "mountpoint -q $mpoint" 2>/dev/null; then
+                ok=1
+                break
+            fi
+            sleep 0.5
+        done
+        if [ "$ok" -eq 0 ]; then
+            echo "WARNING: $name (partition $idx) FUSE mount did not establish"
+        fi
+
         idx=$((idx + 1))
     done
 
-    # NFS export
+    # NFS export — each FUSE mount needs its own fsid for NFS to serve it
     echo "Setting up NFS share..."
+    local exports=""
+    local fsid=1
+    for name in $parts; do
+        exports="$exports
+$VM_MOUNT/$name *(rw,sync,fsid=$fsid,insecure,no_subtree_check,all_squash,anonuid=0,anongid=0)"
+        fsid=$((fsid + 1))
+    done
     remote_sudo bash -c "'
-        echo \"$VM_MOUNT *(rw,sync,fsid=0,insecure,no_subtree_check,crossmnt,all_squash,anonuid=0,anongid=0)\" > /etc/exports
+        echo \"$exports\" > /etc/exports
         exportfs -ra
         systemctl start nfs-kernel-server
     '" 2>&1
 
-    # Mount on macOS
+    # Mount each partition on macOS
     sudo mkdir -p "$MAC_MOUNT"
-    if mount | grep -q "$MAC_MOUNT"; then
-        echo "Already mounted on macOS"
-    else
-        sudo mount -t nfs -o resvport,rw,vers=3,noac "$VM_IP:/mnt/amacaah" "$MAC_MOUNT"
-    fi
+    for name in $parts; do
+        sudo mkdir -p "$MAC_MOUNT/$name"
+        if mount | grep -q "$MAC_MOUNT/$name"; then
+            echo "$name: already mounted on macOS"
+        else
+            sudo mount -t nfs -o resvport,rw,vers=3,noac "$VM_IP:$VM_MOUNT/$name" "$MAC_MOUNT/$name"
+        fi
+    done
 
     echo ""
     echo "=== CF Card Mounted ==="
@@ -278,24 +679,32 @@ cmd_mount() {
 
 cmd_umount() {
     sudo -v
-    # Unmount macOS NFS
+    # Unmount macOS NFS (each partition is a separate mount)
+    local mac_mounts
+    mac_mounts=$(mount | grep "$MAC_MOUNT/" | awk '{print $3}') || true
+    for mp in $mac_mounts; do
+        echo "Unmounting $mp..."
+        sudo umount "$mp" 2>/dev/null || sudo umount -f "$mp" 2>/dev/null || true
+    done
     if mount | grep -q "$MAC_MOUNT"; then
-        echo "Unmounting $MAC_MOUNT..."
         sudo umount "$MAC_MOUNT" 2>/dev/null || sudo umount -f "$MAC_MOUNT" 2>/dev/null || true
     fi
-    sudo rmdir "$MAC_MOUNT" 2>/dev/null || true
+    sudo rm -rf "$MAC_MOUNT" 2>/dev/null || true
 
     local status
     status=$(utmctl status "$VM" 2>/dev/null || echo "stopped")
     if [ "$status" = "started" ] && get_ip 2>/dev/null; then
-        # Sync and unmount all AFFS partitions in VM
+        # Sync and unmount all FUSE partitions in VM
         echo "Syncing CF card..."
         remote_sudo sync 2>/dev/null || true
         remote_sudo exportfs -ua 2>/dev/null || true
-        remote "mount" 2>/dev/null | grep affs | awk '{print $3}' | while read -r mp; do
+        local mounts
+        mounts=$(remote "mount" 2>/dev/null | grep "fuse.*$VM_MOUNT" | awk '{print $3}') || true
+        for mp in $mounts; do
             echo "Unmounting $mp..."
-            remote_sudo umount "$mp" 2>/dev/null || true
-        done || true
+            remote_sudo fusermount -u "$mp" 2>/dev/null || remote_sudo umount "$mp" 2>/dev/null || true
+        done
+        remote_sudo pkill -f amacaah-fuse 2>/dev/null || true
 
         echo "Detaching USB..."
         utmctl usb disconnect "$VM" "$USB_ID" 2>/dev/null || true
@@ -473,13 +882,13 @@ packages:
   - parted
   - usbutils
   - nfs-kernel-server
+  - fuse3
+  - libfuse2t64
 runcmd:
   - systemctl enable --now qemu-guest-agent
-  - apt-get install -y linux-modules-extra-\$(uname -r)
-  - modprobe affs
-  - echo affs >> /etc/modules
   - python3 -m venv /opt/amitools
-  - /opt/amitools/bin/pip install amitools
+  - /opt/amitools/bin/pip install amitools fusepy
+  - echo user_allow_other >> /etc/fuse.conf
   - ln -sf /opt/amitools/bin/rdbtool /usr/local/bin/rdbtool
   - ln -sf /opt/amitools/bin/xdftool /usr/local/bin/xdftool
   - mkdir -p /mnt/amacaah
@@ -664,9 +1073,12 @@ cmd_backup() {
     if [ "$status" = "started" ] && get_ip 2>/dev/null; then
         remote_sudo sync 2>/dev/null || true
         remote_sudo exportfs -ua 2>/dev/null || true
-        remote "mount" 2>/dev/null | grep affs | awk '{print $3}' | while read -r mp; do
-            remote_sudo umount "$mp" 2>/dev/null || true
-        done || true
+        local bk_mounts
+        bk_mounts=$(remote "mount" 2>/dev/null | grep "fuse.*$VM_MOUNT" | awk '{print $3}') || true
+        for mp in $bk_mounts; do
+            remote_sudo fusermount -u "$mp" 2>/dev/null || remote_sudo umount "$mp" 2>/dev/null || true
+        done
+        remote_sudo pkill -f amacaah-fuse 2>/dev/null || true
         utmctl usb disconnect "$VM" "$USB_ID" 2>/dev/null || true
         sleep 1
     fi
@@ -696,6 +1108,10 @@ cmd_restore() {
         exit 1
     fi
 
+    echo "WARNING: This will overwrite the entire CF card!"
+    read -p "Continue? [y/N]: " confirm
+    [ "$confirm" = "y" ] || { echo "Aborted."; exit 1; }
+
     # Unmount from macOS/VM first
     if mount | grep -q "$MAC_MOUNT"; then
         echo "Unmounting $MAC_MOUNT..."
@@ -708,9 +1124,12 @@ cmd_restore() {
     if [ "$status" = "started" ] && get_ip 2>/dev/null; then
         remote_sudo sync 2>/dev/null || true
         remote_sudo exportfs -ua 2>/dev/null || true
-        remote "mount" 2>/dev/null | grep affs | awk '{print $3}' | while read -r mp; do
-            remote_sudo umount "$mp" 2>/dev/null || true
-        done || true
+        local rs_mounts
+        rs_mounts=$(remote "mount" 2>/dev/null | grep "fuse.*$VM_MOUNT" | awk '{print $3}') || true
+        for mp in $rs_mounts; do
+            remote_sudo fusermount -u "$mp" 2>/dev/null || remote_sudo umount "$mp" 2>/dev/null || true
+        done
+        remote_sudo pkill -f amacaah-fuse 2>/dev/null || true
         utmctl usb disconnect "$VM" "$USB_ID" 2>/dev/null || true
         sleep 1
     fi
@@ -719,10 +1138,6 @@ cmd_restore() {
     disk=$(find_mac_disk) || exit 1
     echo "CF card: $disk"
     echo "Restoring from: $src"
-
-    echo "WARNING: This will overwrite the entire CF card!"
-    read -p "Continue? [y/N]: " confirm
-    [ "$confirm" = "y" ] || { echo "Aborted."; exit 1; }
 
     sudo -v
     diskutil unmountDisk force "$disk" >/dev/null 2>&1 || true
@@ -740,7 +1155,7 @@ cmd_status() {
         ls "$MAC_MOUNT/" 2>/dev/null
     elif [ "$vm_status" = "started" ] && get_ip 2>/dev/null; then
         echo "IP: $VM_IP"
-        remote "mount | grep affs" 2>/dev/null && echo "CF: mounted in VM" || echo "CF: not mounted"
+        remote "mount | grep fuse.*$VM_MOUNT" 2>/dev/null && echo "CF: mounted in VM" || echo "CF: not mounted"
     fi
 }
 
