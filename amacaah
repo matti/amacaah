@@ -1,0 +1,763 @@
+#!/bin/bash
+set -euo pipefail
+
+VM="amacaah"
+VM_USER="amacaah"
+USB_ID="8564:4000"  # Transcend TS-RDF8A
+VM_MOUNT="/mnt/amacaah"
+MAC_MOUNT="/Volumes/amacaah"
+CF_DEV=""
+VM_IP=""
+
+remote() { ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o LogLevel=ERROR "$VM_USER@$VM_IP" "$@"; }
+remote_sudo() { remote sudo "$@"; }
+
+usage() {
+    echo "Usage: $0 <command> [args]"
+    echo ""
+    echo "Commands:"
+    echo "  setup          Install deps and create VM (first time)"
+    echo "  format         Wipe & format CF card as Amiga FFS"
+    echo "  mount          Mount CF card → $MAC_MOUNT/DH0/"
+    echo "  umount         Unmount and detach USB"
+    echo "  stop           Stop VM"
+    echo "  ls [path]      List files on CF card"
+    echo "  shell          SSH into VM"
+    echo "  backup <file>  Backup CF card to disk image"
+    echo "  restore <file> Restore CF card from disk image"
+    echo "  reset          Delete VM and recreate from scratch"
+    echo "  status         Show VM and mount status"
+    echo ""
+    echo "Workflow:"
+    echo "  $0 format                          # first time only"
+    echo "  $0 mount"
+    echo "  cp game.lha $MAC_MOUNT/DH0/"
+    echo "  $0 umount"
+    exit 1
+}
+
+wait_for_ssh() {
+    local max="${1:-60}"
+    for i in $(seq 1 "$max"); do
+        VM_IP=$(utmctl ip-address "$VM" 2>/dev/null | head -1) || true
+        if [ -z "${VM_IP:-}" ]; then
+            VM_IP=$(arp -a 2>/dev/null | grep "192.168.64\." | grep -v "incomplete" | grep -v "\.255)" | grep -v "\.1)" | head -1 | grep -oE '192\.168\.64\.[0-9]+') || true
+        fi
+        if [ -n "${VM_IP:-}" ]; then
+            if ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=1 -o LogLevel=ERROR "$VM_USER@$VM_IP" true 2>/dev/null; then
+                return 0
+            fi
+        fi
+        printf "."
+        sleep 1
+    done
+    echo ""
+    echo "ERROR: Could not connect to VM via SSH after ${max}s"
+    return 1
+}
+
+get_ip() {
+    VM_IP=$(utmctl ip-address "$VM" 2>/dev/null | head -1) || true
+    if [ -z "${VM_IP:-}" ]; then
+        VM_IP=$(arp -a 2>/dev/null | grep "192.168.64\." | grep -v "incomplete" | grep -v "\.255)" | grep -v "\.1)" | head -1 | grep -oE '192\.168\.64\.[0-9]+') || true
+    fi
+    if [ -z "${VM_IP:-}" ]; then
+        echo "ERROR: VM not running or no IP. Run: $0 mount"
+        return 1
+    fi
+}
+
+# Ensure VM is running, USB attached, CF device found
+ensure_ready() {
+    local status
+    status=$(utmctl status "$VM" 2>/dev/null || echo "stopped")
+    if [ "$status" != "started" ]; then
+        printf "Ensuring VM..."
+        utmctl start "$VM" &
+        sleep 3
+        echo ""
+    fi
+
+    printf "Waiting for SSH..."
+    wait_for_ssh 60
+    echo " ok"
+
+    printf "Attaching USB..."
+    diskutil unmountDisk force /dev/disk4 >/dev/null 2>&1 || true
+    utmctl usb connect "$VM" "$USB_ID" 2>/dev/null || true
+    sleep 3
+    echo " ok"
+
+    find_cf_device
+    echo "CF: $CF_DEV ($VM_IP)"
+
+    # Ensure AFFS kernel module is loaded
+    remote_sudo modprobe affs 2>/dev/null || true
+}
+
+find_cf_device() {
+    CF_DEV=$(remote "bash -c 'for d in /sys/block/sd*; do [ -e \"\$d\" ] || continue; readlink -f \"\$d/device\" 2>/dev/null | grep -q usb || continue; [ \$(cat \"\$d/size\") -gt 0 ] || continue; echo /dev/\$(basename \$d); break; done'" 2>/dev/null) || true
+    if [ -z "$CF_DEV" ]; then
+        echo "ERROR: No USB storage device found in VM (is CF card inserted?)"
+        return 1
+    fi
+}
+
+# Get partition names from RDB (e.g. "DH0", "DH1")
+get_partitions() {
+    remote_sudo rdbtool "$CF_DEV" list 2>/dev/null | grep "^Partition:" | grep -oE "'[^']+'" | tr -d "'" || true
+}
+
+cmd_format() {
+    if [ "${1:-}" != "--yes" ]; then
+        echo "WARNING: This will ERASE the entire CF card!"
+        read -p "Continue? [y/N]: " confirm
+        [ "$confirm" = "y" ] || { echo "Aborted."; exit 1; }
+    fi
+
+    sudo -v
+
+    # Unmount macOS side first
+    if mount | grep -q "$MAC_MOUNT"; then
+        echo "Unmounting $MAC_MOUNT..."
+        sudo umount "$MAC_MOUNT" 2>/dev/null || sudo umount -f "$MAC_MOUNT" 2>/dev/null || true
+    fi
+    sudo rmdir "$MAC_MOUNT" 2>/dev/null || true
+
+    ensure_ready
+
+    # Unmount all AFFS in VM
+    remote_sudo exportfs -ua 2>/dev/null || true
+    remote "mount" 2>/dev/null | grep affs | awk '{print $3}' | while read -r mp; do
+        echo "Unmounting $mp..."
+        remote_sudo umount "$mp" 2>/dev/null || true
+    done || true
+
+    # Write format script to VM
+    remote "cat > /tmp/format_amacaah.py" << 'PYEOF'
+"""Format an Amiga FFS partition using amitools API."""
+import sys
+
+from amitools.fs.blkdev.RawBlockDevice import RawBlockDevice
+from amitools.fs.rdb.RDisk import RDisk
+from amitools.fs.ADFSVolume import ADFSVolume
+from amitools.fs.FSString import FSString
+
+
+def format_partition(device="/dev/sdc", part_index=0, name="DH0"):
+    raw = RawBlockDevice(device, block_bytes=512)
+    raw.open()
+
+    rdisk = RDisk(raw)
+    rdisk.open()
+
+    part = rdisk.get_partition(part_index)
+    pbd = part.create_blkdev(True)
+    pbd.open()
+
+    print(f"Partition: blocks={pbd.num_blocks} bs={pbd.block_bytes}")
+
+    vol = ADFSVolume(pbd)
+    vol.create(FSString(name), dos_type=0x444F5303, is_ffs=True, is_intl=True)
+    vol.close()
+    pbd.close()
+    rdisk.close()
+
+    print(f"Formatted '{name}' (FFS International) OK")
+
+
+if __name__ == "__main__":
+    dev = sys.argv[1] if len(sys.argv) > 1 else "/dev/sdc"
+    name = sys.argv[2] if len(sys.argv) > 2 else "DH0"
+    format_partition(dev, 0, name)
+PYEOF
+
+    printf "Zeroing disk..."
+    remote_sudo dd if=/dev/zero of="$CF_DEV" bs=1M 2>/dev/null || true
+    remote_sudo sync
+    echo " ok"
+
+    echo "Creating RDB partition table..."
+    remote_sudo rdbtool -f -v "$CF_DEV" init + add bs=2048 2>&1
+    remote_sudo partprobe "$CF_DEV" 2>/dev/null
+
+    local part="${CF_DEV}1"
+    for _ in $(seq 1 10); do
+        remote "test -b $part" 2>/dev/null && break
+        sleep 1
+    done
+
+    echo "Formatting Amiga FFS..."
+    remote_sudo /opt/amitools/bin/python3 /tmp/format_amacaah.py "$CF_DEV" 2>&1
+
+    # Verify: mount and check empty
+    local mpoint="$VM_MOUNT/DH0"
+    remote_sudo mkdir -p "$mpoint" 2>/dev/null
+    remote_sudo rm -rf "$mpoint"/* 2>/dev/null || true
+    remote_sudo mount -t affs "$part" "$mpoint" 2>&1
+    local files
+    files=$(remote "ls -A $mpoint" 2>/dev/null)
+    if [ -n "$files" ]; then
+        echo "ERROR: Partition not empty after format: $files"
+        echo "Something is wrong with the format."
+    else
+        echo "Verified: partition is empty"
+    fi
+    remote_sudo umount "$mpoint" 2>/dev/null || true
+
+    echo ""
+    echo "Done. Now run: $0 mount"
+}
+
+cmd_mount() {
+    sudo -v
+    ensure_ready
+
+    # Ensure kernel sees partitions
+    remote_sudo partprobe "$CF_DEV" 2>/dev/null || true
+    sleep 1
+
+    # Get partition names from RDB
+    local parts
+    parts=$(get_partitions)
+    if [ -z "$parts" ]; then
+        echo "ERROR: No Amiga partitions found. Run: $0 format"
+        return 1
+    fi
+
+    # Mount each partition inside VM
+    local idx=1
+    remote_sudo mkdir -p "$VM_MOUNT" 2>/dev/null
+    for name in $parts; do
+        local part="${CF_DEV}${idx}"
+        local mpoint="$VM_MOUNT/$name"
+
+        # Wait for partition device
+        for _ in $(seq 1 5); do
+            remote "test -b $part" 2>/dev/null && break
+            sleep 1
+        done
+
+        if remote "mount | grep -q '$mpoint'" 2>/dev/null; then
+            echo "$name ($part): already mounted"
+        else
+            echo "Mounting $name ($part)..."
+            remote_sudo mkdir -p "$mpoint"
+            remote_sudo mount -t affs "$part" "$mpoint" 2>&1
+        fi
+        idx=$((idx + 1))
+    done
+
+    # NFS export
+    echo "Setting up NFS share..."
+    remote_sudo bash -c "'
+        echo \"$VM_MOUNT *(rw,sync,fsid=0,insecure,no_subtree_check,crossmnt,all_squash,anonuid=0,anongid=0)\" > /etc/exports
+        exportfs -ra
+        systemctl start nfs-kernel-server
+    '" 2>&1
+
+    # Mount on macOS
+    sudo mkdir -p "$MAC_MOUNT"
+    if mount | grep -q "$MAC_MOUNT"; then
+        echo "Already mounted on macOS"
+    else
+        sudo mount -t nfs -o resvport,rw,vers=3,noac "$VM_IP:/mnt/amacaah" "$MAC_MOUNT"
+    fi
+
+    echo ""
+    echo "=== CF Card Mounted ==="
+    ls "$MAC_MOUNT/"
+    echo ""
+    for name in $parts; do
+        echo "  $MAC_MOUNT/$name/"
+    done
+    echo ""
+    echo "Copy files:  cp game.lha $MAC_MOUNT/DH0/"
+    echo "Done:        $0 umount"
+}
+
+cmd_umount() {
+    sudo -v
+    # Unmount macOS NFS
+    if mount | grep -q "$MAC_MOUNT"; then
+        echo "Unmounting $MAC_MOUNT..."
+        sudo umount "$MAC_MOUNT" 2>/dev/null || sudo umount -f "$MAC_MOUNT" 2>/dev/null || true
+    fi
+    sudo rmdir "$MAC_MOUNT" 2>/dev/null || true
+
+    local status
+    status=$(utmctl status "$VM" 2>/dev/null || echo "stopped")
+    if [ "$status" = "started" ] && get_ip 2>/dev/null; then
+        # Sync and unmount all AFFS partitions in VM
+        echo "Syncing CF card..."
+        remote_sudo sync 2>/dev/null || true
+        remote_sudo exportfs -ua 2>/dev/null || true
+        remote "mount" 2>/dev/null | grep affs | awk '{print $3}' | while read -r mp; do
+            echo "Unmounting $mp..."
+            remote_sudo umount "$mp" 2>/dev/null || true
+        done || true
+
+        echo "Detaching USB..."
+        utmctl usb disconnect "$VM" "$USB_ID" 2>/dev/null || true
+    fi
+
+    echo "Done. Safe to remove CF card."
+}
+
+cmd_stop() {
+    local status
+    status=$(utmctl status "$VM" 2>/dev/null || echo "stopped")
+    if [ "$status" = "started" ]; then
+        echo "Stopping VM..."
+        utmctl stop "$VM" 2>/dev/null || true
+    fi
+    echo "Done."
+}
+
+cmd_ls() {
+    if mount | grep -q "$MAC_MOUNT"; then
+        ls -la "$MAC_MOUNT/${1:-}"
+    else
+        get_ip
+        remote "ls -la $VM_MOUNT/${1:-}" 2>&1
+    fi
+}
+
+cmd_shell() {
+    get_ip
+    echo "CF card at: $VM_MOUNT"
+    ssh -o StrictHostKeyChecking=accept-new "$VM_USER@$VM_IP"
+}
+
+cmd_reset() {
+    sudo -v
+    echo "This will delete the VM and recreate it from scratch."
+    if [ "${1:-}" != "--yes" ]; then
+        read -p "Continue? [y/N]: " confirm
+        [ "$confirm" = "y" ] || { echo "Aborted."; exit 1; }
+    fi
+
+    # Unmount macOS NFS
+    if mount | grep -q "$MAC_MOUNT"; then
+        echo "Unmounting $MAC_MOUNT..."
+        sudo umount "$MAC_MOUNT" || sudo umount -f "$MAC_MOUNT"
+        if mount | grep -q "$MAC_MOUNT"; then
+            echo "ERROR: Failed to unmount $MAC_MOUNT"
+            exit 1
+        fi
+    fi
+    sudo rmdir "$MAC_MOUNT" 2>/dev/null || true
+
+    # Stop VM
+    if utmctl status "$VM" 2>/dev/null | grep -q started; then
+        echo "Disconnecting USB..."
+        utmctl usb disconnect "$VM" "$USB_ID" 2>/dev/null || true
+        echo "Stopping VM..."
+        utmctl stop "$VM"
+        sleep 2
+        if utmctl status "$VM" 2>/dev/null | grep -q started; then
+            echo "ERROR: VM still running"
+            exit 1
+        fi
+    fi
+
+    # Delete VM
+    if utmctl list 2>/dev/null | grep -q "$VM"; then
+        echo "Deleting VM..."
+        utmctl delete "$VM"
+        sleep 2
+        if utmctl list 2>/dev/null | grep -q "$VM"; then
+            echo "ERROR: VM still exists"
+            exit 1
+        fi
+    fi
+
+    echo "VM deleted."
+    echo ""
+
+    cmd_setup_vm
+}
+
+cmd_setup() {
+    echo "=== macOS Dependencies ==="
+
+    if ! command -v utmctl &>/dev/null; then
+        echo "ERROR: UTM not installed. Get it from https://mac.getutm.app"
+        echo "       (install the .dmg, not the App Store version)"
+        exit 1
+    fi
+    echo "utmctl: ok"
+
+    if ! command -v mkisofs &>/dev/null; then
+        echo "Installing cdrtools (mkisofs)..."
+        brew install cdrtools
+    fi
+    echo "mkisofs: ok"
+
+    if ! command -v qemu-img &>/dev/null; then
+        echo "Installing qemu (qemu-img)..."
+        brew install qemu
+    fi
+    echo "qemu-img: ok"
+
+    echo ""
+    cmd_setup_vm
+}
+
+cmd_setup_vm() {
+    local UTM_DIR="$HOME/Library/Containers/com.utmapp.UTM/Data/Documents"
+    local CACHE_DIR="$HOME/.cache/amacaah"
+    local CLOUD_IMG_URL="https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    local CLOUD_IMG="$CACHE_DIR/ubuntu-24.04-arm64.img"
+    local DISK_SIZE="4G"
+
+    mkdir -p "$CACHE_DIR"
+
+    if ! command -v utmctl &>/dev/null; then
+        echo "ERROR: utmctl not found. Install UTM from https://mac.getutm.app"
+        exit 1
+    fi
+
+    if utmctl list 2>/dev/null | grep -q "$VM"; then
+        echo "VM '$VM' already exists."
+        echo "Delete it first: utmctl stop '$VM'; utmctl delete '$VM'"
+        exit 1
+    fi
+
+    # Download Ubuntu cloud image
+    if [ ! -f "$CLOUD_IMG" ]; then
+        echo "Downloading Ubuntu 24.04 cloud image..."
+        curl -L -# -o "$CLOUD_IMG" "$CLOUD_IMG_URL"
+    else
+        echo "Using cached cloud image"
+    fi
+
+    # Create cloud-init seed ISO
+    echo "Creating cloud-init config..."
+    local SEED_DIR
+    SEED_DIR=$(mktemp -d)
+
+    cat > "$SEED_DIR/meta-data" << EOF
+instance-id: amacaah-cf-vm
+local-hostname: amacaah
+EOF
+
+    # Generate SSH key if needed
+    if [ ! -f "$HOME/.ssh/id_ed25519.pub" ] && [ ! -f "$HOME/.ssh/id_rsa.pub" ]; then
+        echo "No SSH key found, generating one..."
+        ssh-keygen -t ed25519 -f "$HOME/.ssh/id_ed25519" -N "" -q
+    fi
+    local SSH_KEY
+    SSH_KEY=$(cat "$HOME/.ssh/id_ed25519.pub" 2>/dev/null || cat "$HOME/.ssh/id_rsa.pub" 2>/dev/null)
+
+    cat > "$SEED_DIR/user-data" << EOF
+#cloud-config
+hostname: amacaah
+manage_etc_hosts: true
+users:
+  - name: $VM_USER
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - $SSH_KEY
+package_update: true
+packages:
+  - qemu-guest-agent
+  - python3-pip
+  - python3-venv
+  - mc
+  - file
+  - lhasa
+  - rsync
+  - parted
+  - usbutils
+  - nfs-kernel-server
+runcmd:
+  - systemctl enable --now qemu-guest-agent
+  - apt-get install -y linux-modules-extra-\$(uname -r)
+  - modprobe affs
+  - echo affs >> /etc/modules
+  - python3 -m venv /opt/amitools
+  - /opt/amitools/bin/pip install amitools
+  - ln -sf /opt/amitools/bin/rdbtool /usr/local/bin/rdbtool
+  - ln -sf /opt/amitools/bin/xdftool /usr/local/bin/xdftool
+  - mkdir -p /mnt/amacaah
+EOF
+
+    echo "Creating seed ISO..."
+    if ! command -v mkisofs &>/dev/null; then
+        echo "Installing cdrtools (for mkisofs)..."
+        brew install cdrtools
+    fi
+    mkisofs -output "$CACHE_DIR/seed.img" -volid cidata -joliet -rock "$SEED_DIR" 2>/dev/null
+    rm -rf "$SEED_DIR"
+
+    # Create VM disk
+    echo "Creating VM disk..."
+    local DISK_IMG="$CACHE_DIR/disk.qcow2"
+    cp "$CLOUD_IMG" "$DISK_IMG"
+    qemu-img resize "$DISK_IMG" "$DISK_SIZE" 2>/dev/null
+
+    # Create VM via AppleScript
+    echo "Creating UTM VM via AppleScript..."
+    osascript << 'APPLESCRIPT'
+tell application "UTM"
+    -- Create a new QEMU VM for aarch64
+    set vm to make new virtual machine with properties {backend:qemu, configuration:{name:"amacaah", architecture:"aarch64", memory:1024}}
+end tell
+APPLESCRIPT
+
+    sleep 2
+
+    # Find the VM directory
+    local VM_DIR
+    VM_DIR=$(find "$UTM_DIR" -maxdepth 1 -name "*.utm" -exec sh -c '
+        /usr/libexec/PlistBuddy -c "Print :Information:Name" "$1/config.plist" 2>/dev/null | grep -q "amacaah" && echo "$1"
+    ' _ {} \; | head -1)
+
+    if [ -z "$VM_DIR" ]; then
+        echo "ERROR: Could not find created VM directory"
+        exit 1
+    fi
+
+    echo "VM directory: $VM_DIR"
+
+    # Configure VM with PlistBuddy
+    local PLIST="$VM_DIR/config.plist"
+    local PB="/usr/libexec/PlistBuddy"
+
+    # Enable USB sharing
+    $PB -c "Set :Input:UsbSharing true" "$PLIST" 2>/dev/null || \
+        $PB -c "Add :Input:UsbSharing bool true" "$PLIST"
+    $PB -c "Set :Input:MaximumUsbShare 3" "$PLIST" 2>/dev/null || \
+        $PB -c "Add :Input:MaximumUsbShare integer 3" "$PLIST"
+
+    # Copy disk and seed images into VM bundle
+    mkdir -p "$VM_DIR/Data"
+    local DISK_UUID
+    DISK_UUID=$(uuidgen)
+    local DISK_FILE="${DISK_UUID}.qcow2"
+    cp "$DISK_IMG" "$VM_DIR/Data/$DISK_FILE"
+
+    local SEED_UUID
+    SEED_UUID=$(uuidgen)
+    local SEED_FILE="${SEED_UUID}.qcow2"
+    qemu-img convert -f raw -O qcow2 "$CACHE_DIR/seed.img" "$VM_DIR/Data/$SEED_FILE"
+
+    # Replace default Drive array from AppleScript with our drives
+    $PB -c "Delete :Drive" "$PLIST" 2>/dev/null || true
+    $PB -c "Add :Drive array" "$PLIST"
+    $PB -c "Add :Drive:0 dict" "$PLIST"
+    $PB -c "Add :Drive:0:Identifier string $DISK_UUID" "$PLIST"
+    $PB -c "Add :Drive:0:ImageName string $DISK_FILE" "$PLIST"
+    $PB -c "Add :Drive:0:ImageType string Disk" "$PLIST"
+    $PB -c "Add :Drive:0:Interface string VirtIO" "$PLIST"
+    $PB -c "Add :Drive:0:InterfaceVersion integer 1" "$PLIST"
+    $PB -c "Add :Drive:0:ReadOnly bool false" "$PLIST"
+
+    # Add seed/cloud-init drive
+    $PB -c "Add :Drive:1 dict" "$PLIST"
+    $PB -c "Add :Drive:1:Identifier string $SEED_UUID" "$PLIST"
+    $PB -c "Add :Drive:1:ImageName string $SEED_FILE" "$PLIST"
+    $PB -c "Add :Drive:1:ImageType string Disk" "$PLIST"
+    $PB -c "Add :Drive:1:Interface string VirtIO" "$PLIST"
+    $PB -c "Add :Drive:1:InterfaceVersion integer 1" "$PLIST"
+    $PB -c "Add :Drive:1:ReadOnly bool false" "$PLIST"
+
+    echo "VM created at $VM_DIR"
+
+    # Quit and relaunch UTM so it re-reads the plist
+    echo "Reloading UTM..."
+    osascript -e 'tell application "UTM" to quit' 2>/dev/null
+    sleep 3
+    open -a UTM
+    sleep 3
+
+    # Boot and wait for provisioning
+    echo ""
+    echo "Starting VM for first boot (cloud-init provisioning)..."
+    echo "This takes 2-3 minutes. Packages + amitools will be installed automatically."
+    echo ""
+
+    utmctl start "$VM" &
+    sleep 5
+
+    echo "Waiting for VM to boot and provision..."
+    for i in $(seq 1 120); do
+        VM_IP=$(utmctl ip-address "$VM" 2>/dev/null | head -1) || true
+        if [ -z "${VM_IP:-}" ]; then
+            VM_IP=$(arp -a 2>/dev/null | grep "192.168.64\." | grep -v "incomplete" | grep -v "\.255)" | grep -v "\.1)" | head -1 | grep -oE '192\.168\.64\.[0-9]+') || true
+        fi
+        if [ -n "${VM_IP:-}" ]; then
+            if ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 -o LogLevel=ERROR "$VM_USER@$VM_IP" true 2>/dev/null; then
+                echo "SSH ready at $VM_IP"
+                break
+            fi
+        fi
+        printf "."
+        sleep 2
+    done
+    echo ""
+
+    if [ -z "${VM_IP:-}" ]; then
+        echo "VM started but SSH not ready yet."
+        echo "Check UTM window -- cloud-init may still be running."
+        echo "Once booted, run: $0 mount"
+        return 0
+    fi
+
+    # Wait for cloud-init to finish
+    echo "Waiting for cloud-init to finish..."
+    ssh -o LogLevel=ERROR "$VM_USER@$VM_IP" "cloud-init status --wait" 2>&1 | tail -1
+
+    # Verify amitools
+    if ssh -o LogLevel=ERROR "$VM_USER@$VM_IP" "rdbtool --help" >/dev/null 2>&1; then
+        echo "amitools: OK"
+    else
+        echo "amitools not ready yet, installing..."
+        ssh -o LogLevel=ERROR "$VM_USER@$VM_IP" "sudo python3 -m venv /opt/amitools && sudo /opt/amitools/bin/pip install amitools && sudo ln -sf /opt/amitools/bin/rdbtool /usr/local/bin/rdbtool"
+    fi
+
+    echo ""
+    echo "=== Setup complete ==="
+    echo "VM: $VM ($VM_IP)"
+    echo "User: $VM_USER (passwordless sudo, SSH key only)"
+    echo "SSH: ssh $VM_USER@$VM_IP"
+    echo ""
+    echo "Run: $0 mount"
+}
+
+# Find CF card disk on macOS (by USB vendor ID)
+find_mac_disk() {
+    # Detach from VM if connected
+    utmctl usb disconnect "$VM" "$USB_ID" 2>/dev/null || true
+    sleep 3
+
+    local disk
+    disk=$(diskutil list external physical 2>/dev/null | grep "^/dev/" | awk '{print $1}') || true
+    if [ -z "$disk" ]; then
+        echo "ERROR: No external disk found (is CF card reader plugged in?)" >&2
+        return 1
+    fi
+    echo "$disk"
+}
+
+cmd_backup() {
+    if [ $# -eq 0 ]; then
+        echo "Usage: $0 backup <file.img.gz>"
+        exit 1
+    fi
+    sudo -v
+    local dest="$1"
+    [[ "$dest" == *.img.gz ]] || dest="${dest}.img.gz"
+
+    # Unmount from macOS/VM first
+    if mount | grep -q "$MAC_MOUNT"; then
+        echo "Unmounting $MAC_MOUNT..."
+        sudo umount "$MAC_MOUNT" 2>/dev/null || sudo umount -f "$MAC_MOUNT" 2>/dev/null || true
+    fi
+    sudo rmdir "$MAC_MOUNT" 2>/dev/null || true
+
+    local status
+    status=$(utmctl status "$VM" 2>/dev/null || echo "stopped")
+    if [ "$status" = "started" ] && get_ip 2>/dev/null; then
+        remote_sudo sync 2>/dev/null || true
+        remote_sudo exportfs -ua 2>/dev/null || true
+        remote "mount" 2>/dev/null | grep affs | awk '{print $3}' | while read -r mp; do
+            remote_sudo umount "$mp" 2>/dev/null || true
+        done || true
+        utmctl usb disconnect "$VM" "$USB_ID" 2>/dev/null || true
+        sleep 1
+    fi
+
+    local disk
+    disk=$(find_mac_disk) || exit 1
+    echo "CF card: $disk"
+    echo "Backing up to: $dest"
+    diskutil unmountDisk force "$disk" >/dev/null 2>&1 || true
+    local size
+    size=$(diskutil info "$disk" 2>/dev/null | grep "Disk Size" | grep -oE '[0-9]+ Bytes' | awk '{print $1}')
+    local count=$(( size / 1048576 ))
+    echo "Reading ${count}MB..."
+    sudo dd if="$disk" bs=1M count="$count" 2>/dev/null | gzip > "$dest"
+    echo "Done. $(du -h "$dest" | awk '{print $1}')"
+}
+
+cmd_restore() {
+    if [ $# -eq 0 ]; then
+        echo "Usage: $0 restore <file.img.gz>"
+        exit 1
+    fi
+    local src="$1"
+    [[ "$src" == *.img.gz ]] || src="${src}.img.gz"
+    if [ ! -f "$src" ]; then
+        echo "ERROR: File not found: $src"
+        exit 1
+    fi
+
+    # Unmount from macOS/VM first
+    if mount | grep -q "$MAC_MOUNT"; then
+        echo "Unmounting $MAC_MOUNT..."
+        sudo umount "$MAC_MOUNT" 2>/dev/null || sudo umount -f "$MAC_MOUNT" 2>/dev/null || true
+    fi
+    sudo rmdir "$MAC_MOUNT" 2>/dev/null || true
+
+    local status
+    status=$(utmctl status "$VM" 2>/dev/null || echo "stopped")
+    if [ "$status" = "started" ] && get_ip 2>/dev/null; then
+        remote_sudo sync 2>/dev/null || true
+        remote_sudo exportfs -ua 2>/dev/null || true
+        remote "mount" 2>/dev/null | grep affs | awk '{print $3}' | while read -r mp; do
+            remote_sudo umount "$mp" 2>/dev/null || true
+        done || true
+        utmctl usb disconnect "$VM" "$USB_ID" 2>/dev/null || true
+        sleep 1
+    fi
+
+    local disk
+    disk=$(find_mac_disk) || exit 1
+    echo "CF card: $disk"
+    echo "Restoring from: $src"
+
+    echo "WARNING: This will overwrite the entire CF card!"
+    read -p "Continue? [y/N]: " confirm
+    [ "$confirm" = "y" ] || { echo "Aborted."; exit 1; }
+
+    sudo -v
+    diskutil unmountDisk force "$disk" >/dev/null 2>&1 || true
+    gunzip -c "$src" | sudo dd of="$disk" bs=1M 2>/dev/null
+    echo "Done."
+}
+
+cmd_status() {
+    local vm_status
+    vm_status=$(utmctl status "$VM" 2>/dev/null || echo "not found")
+    echo "VM: $vm_status"
+
+    if mount | grep -q "$MAC_MOUNT"; then
+        echo "CF: mounted at $MAC_MOUNT"
+        ls "$MAC_MOUNT/" 2>/dev/null
+    elif [ "$vm_status" = "started" ] && get_ip 2>/dev/null; then
+        echo "IP: $VM_IP"
+        remote "mount | grep affs" 2>/dev/null && echo "CF: mounted in VM" || echo "CF: not mounted"
+    fi
+}
+
+[ $# -ge 1 ] || usage
+
+CMD="$1"; shift
+case "$CMD" in
+    setup)   cmd_setup ;;
+    format)  cmd_format "$@" ;;
+    mount)   cmd_mount ;;
+    umount)  cmd_umount ;;
+    stop)    cmd_stop ;;
+    ls)      cmd_ls "$@" ;;
+    shell)   cmd_shell ;;
+    backup)  cmd_backup "$@" ;;
+    restore) cmd_restore "$@" ;;
+    reset)   cmd_reset "$@" ;;
+    status)  cmd_status ;;
+    *)       usage ;;
+esac
